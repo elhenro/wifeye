@@ -1,0 +1,11 @@
+build/
+sdkconfig
+sdkconfig.old
+.venv/
+__pycache__/
+*.pyc
+flipper/*.fap
+flipper/.ufbt/
+.idea/
+.vscode/
+flipper/dist/

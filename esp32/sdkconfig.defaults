@@ -1,0 +1,15 @@
+# No console output: UART0 belongs to the Flipper link.
+CONFIG_ESP_CONSOLE_NONE=y
+CONFIG_LOG_DEFAULT_LEVEL_NONE=y
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
+
+# CSI support is off by default in ESP-IDF.
+CONFIG_ESP_WIFI_CSI_ENABLED=y
+
+# 4 MB flash on the official devboard module, custom table for a roomy app.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_FREERTOS_HZ=1000
