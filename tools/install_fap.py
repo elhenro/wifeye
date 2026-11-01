@@ -69,8 +69,11 @@ def main():
         ser.write(CLI_EOL)
         read_until(ser, CLI_PROMPT)
 
-        cli(ser, "storage mkdir /ext/apps")
-        cli(ser, "storage mkdir /ext/apps/GPIO")
+        acc = ""
+        for part in args.dest.rsplit("/", 1)[0].split("/"):
+            if part:
+                acc += "/" + part
+                cli(ser, f"storage mkdir \"{acc}\"")
         cli(ser, f"storage remove \"{args.dest}\"")
 
         chunk = 8192
