@@ -60,6 +60,9 @@
  * deviation is pure division noise. Only bins with a real signal enter the
  * mean and the cluster scan. */
 #define WIFEYE_MIN_MAG 8
+/* Smallest reference a bin may be divided by: two counts of noise on a weak
+ * bin must not read as 50 % deviation. */
+#define WIFEYE_REF_FLOOR 24
 
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -68,6 +71,7 @@ static int16_t s_base[WIFEYE_MAX_SUBCARRIERS];
 static int16_t s_dev[WIFEYE_MAX_SUBCARRIERS];
 static uint8_t s_valid[WIFEYE_MAX_SUBCARRIERS];
 static uint8_t s_n_valid;
+static int32_t s_base_ref; /* mean magnitude of the calibrated frame */
 static bool s_base_ready;
 static uint16_t s_motion_ema;
 static int8_t s_rssi;
@@ -132,41 +136,35 @@ static void csi_rx_cb(void* ctx, wifi_csi_info_t* info) {
     if (info->len != WIFEYE_MAX_SUBCARRIERS * 2) return;
     uint8_t n = WIFEYE_MAX_SUBCARRIERS;
 
+    /* First pass: per-frame mean magnitude. Receiver gain is not constant -
+     * an AGC step or a reflector changing the path rescales *every*
+     * subcarrier at once, and comparing raw magnitudes reads that gain jump
+     * as huge motion (measured: idle deviation 150 -> 250 with nobody
+     * moving). Normalising each frame to the baseline's reference level
+     * removes the common scale, so only the pattern across the band moves. */
+    int32_t mags[WIFEYE_MAX_SUBCARRIERS];
+    int32_t sum = 0;
+    uint8_t used = 0;
     for (uint8_t i = 0; i < n; i++) {
         int ci = info->buf[2 * i];
         int cq = info->buf[2 * i + 1];
-        int mag = (ci < 0 ? -ci : ci) + (cq < 0 ? -cq : cq);
-
-        if (!ready) {
-            s_base[i] = (int16_t)mag;
-            s_valid[i] = (uint8_t)(mag >= WIFEYE_MIN_MAG);
-            s_dev[i] = 0;
-            continue;
-        }
-
-        if (!s_valid[i]) {
-            s_dev[i] = 0;
-            continue;
-        }
-
-        int32_t ref = s_base[i] + 8;
-        int32_t diff = mag - s_base[i];
-        int32_t pct = diff * 100 / ref;
-        if (pct > 32767) pct = 32767;
-        if (pct < -32768) pct = -32768;
-        s_dev[i] = (int16_t)pct;
-
-        if (diff < 0) diff = -diff;
-        if (diff * 100 < ref * WIFEYE_BASE_QUIET_DEV) {
-            s_base[i] = (int16_t)(s_base[i] + (mag - s_base[i]) / WIFEYE_BASE_ALPHA);
+        int32_t mag = (ci < 0 ? -ci : ci) + (cq < 0 ? -cq : cq);
+        mags[i] = mag;
+        if (mag >= WIFEYE_MIN_MAG) {
+            sum += mag;
+            used++;
         }
     }
+    if (used < 8) return; /* frame too damaged to judge */
 
     if (!ready) {
-        uint8_t valid = 0;
-        for (uint8_t k = 0; k < n; k++) valid += s_valid[k] ? 1u : 0u;
-        if (valid < 8) return; /* frame too damaged to learn a baseline from */
-        s_n_valid = valid;
+        for (uint8_t i = 0; i < n; i++) {
+            s_base[i] = (int16_t)mags[i];
+            s_valid[i] = (uint8_t)(mags[i] >= WIFEYE_MIN_MAG);
+            s_dev[i] = 0;
+        }
+        s_n_valid = used;
+        s_base_ref = sum / used;
 
         portENTER_CRITICAL(&s_mux);
         s_base_ready = true;
@@ -174,6 +172,33 @@ static void csi_rx_cb(void* ctx, wifi_csi_info_t* info) {
         s_clusters.dev_sum = 0;
         portEXIT_CRITICAL(&s_mux);
         return;
+    }
+
+    int32_t frame_ref = sum / used;
+    int32_t q8 = s_base_ref > 0 ? (s_base_ref * 256) / frame_ref : 256;
+    if (q8 > 1024) q8 = 1024; /* clamp a 4x step, do not trust it */
+    if (q8 < 64) q8 = 64;
+
+    for (uint8_t i = 0; i < n; i++) {
+        if (!s_valid[i]) {
+            s_dev[i] = 0;
+            continue;
+        }
+
+        int32_t mag = (mags[i] * q8) >> 8;
+        int32_t ref = s_base[i] + 8;
+        /* Weak bins carry a count or two of noise: without a floor those
+         * couple of counts divide up to 50 % and never settle. */
+        if (ref < WIFEYE_REF_FLOOR) ref = WIFEYE_REF_FLOOR;
+        int32_t diff = mag - s_base[i];
+        int32_t pct = diff * 100 / ref;
+        if (pct > 32767) pct = 32767;
+        if (pct < -32768) pct = -32768;
+        s_dev[i] = (int16_t)pct;
+
+        if (pct < WIFEYE_BASE_QUIET_DEV && pct > -WIFEYE_BASE_QUIET_DEV) {
+            s_base[i] = (int16_t)(s_base[i] + (mag - s_base[i]) / WIFEYE_BASE_ALPHA);
+        }
     }
 
     /* Group the perturbed bins: each run is one reflector's fingerprint. */
@@ -199,6 +224,7 @@ static void csi_rx_cb(void* ctx, wifi_csi_info_t* info) {
 static void calibrate(void) {
     portENTER_CRITICAL(&s_mux);
     s_base_ready = false;
+    s_base_ref = 0;
     s_motion_ema = 0;
     s_floor = 0;
     s_floor_ticks = 0;

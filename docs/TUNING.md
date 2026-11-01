@@ -31,6 +31,8 @@ gate is clamped at `WIFEYE_GATE_MAX`. OK (recalibrate) restarts the learning.
 | `WIFEYE_BASE_ALPHA` | 16 | baseline follows the room by 1/16 per quiet frame |
 | `WIFEYE_BASE_QUIET_DEV` | 6 | baseline only re-learns below 6 % deviation (a mover must not become the baseline) |
 | `WIFEYE_MIN_MAG` | 8 | subcarriers below this magnitude are null/guard bins and never enter the math |
+| `WIFEYE_REF_FLOOR` | 24 | smallest divisor for a bin's deviation: two noise counts on a weak bin must not read as 50 % |
+| frame gain normalisation | on | every frame is rescaled to the calibration frame's mean magnitude; an AGC step changes all bins at once and must not look like motion |
 | `s_cluster_thr` | 14 | per-subcarrier deviation (%) that counts as movement |
 | `WIFEYE_TICK_MS` | 50 | UART stream rate (20 Hz) |
 | `WIFEYE_PRESENCE_TICKS` | 8 | ticks above `gate` needed to latch presence |
@@ -43,6 +45,7 @@ gate is clamped at `WIFEYE_GATE_MAX`. OK (recalibrate) restarts the learning.
 | Symptom | Try |
 |---------|-----|
 | Never shows MOTION while you move | `WIFEYE_MOTION_GAIN` up, or `s_cluster_thr` down |
+| Idle motion drifts between 150 and 250 with nobody moving | already handled by frame gain normalisation; if it persists the AP is too weak (-85 dBm and below) |
 | MOTION never clears when the room is empty | recalibrate while standing still (re-learns the floor), then sensitivity down, then `WIFEYE_BASE_ALPHA` faster (smaller) |
 | Blips jitter around the dial | `s_cluster_thr` up (fewer, stronger runs) |
 | Only one blip for two people | expected: near-equal path lengths share a band |
