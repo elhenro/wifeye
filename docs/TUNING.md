@@ -11,10 +11,17 @@ compile-time.
 | Left / Right | sensitivity `0..10`, `contact_thr = 600 − 40·sens` |
 | OK (short) | recalibrate: re-learn the empty-room baseline |
 
-Presence requires `motion > contact_thr / 2` for 8 ticks (400 ms); blips are
-gated at the same `contact_thr / 2` so the pill and the blips never disagree.
-At sensitivity 5 (`contact_thr = 400`) a *quiet* room measured ~110 with an AP
-at −87 dBm, i.e. 1.8× headroom.
+Presence requires `motion > gate` for 8 ticks (400 ms); blips are gated at the
+same `gate`, so the pill and the blips never disagree.
+
+`gate` is the larger of `contact_thr / 2` and the idle floor learned at boot:
+three seconds of quiet after the baseline locks record the highest `motion`
+seen, and the gate sits 25 % above it. The floor is a property of the room and
+of the AP the hop landed on - a −90 dBm band idles around 220, which would trip
+a fixed 200 gate forever. Learning only happens while `s_floor_ticks` is still
+counting, so stand still (or leave the room) for the first three seconds after
+opening the app; moving during that window teaches it your own motion and the
+gate is clamped at `WIFEYE_GATE_MAX`. OK (recalibrate) restarts the learning.
 
 ## Firmware constants (`esp32/main/wifeye.c`)
 
@@ -26,14 +33,17 @@ at −87 dBm, i.e. 1.8× headroom.
 | `WIFEYE_MIN_MAG` | 8 | subcarriers below this magnitude are null/guard bins and never enter the math |
 | `s_cluster_thr` | 14 | per-subcarrier deviation (%) that counts as movement |
 | `WIFEYE_TICK_MS` | 50 | UART stream rate (20 Hz) |
-| `WIFEYE_PRESENCE_TICKS` | 8 | ticks above threshold needed to latch presence |
+| `WIFEYE_PRESENCE_TICKS` | 8 | ticks above `gate` needed to latch presence |
+| `WIFEYE_FLOOR_TICKS` | 60 | ticks (3 s) of quiet boot spent measuring the idle floor |
+| `WIFEYE_FLOOR_DIV` | 4 | gate = learned floor + floor/4 |
+| `WIFEYE_GATE_MAX` | 900 | ceiling on the learned gate, so a noisy boot can never mute the sensor |
 
 ### Symptom → knob
 
 | Symptom | Try |
 |---------|-----|
 | Never shows MOTION while you move | `WIFEYE_MOTION_GAIN` up, or `s_cluster_thr` down |
-| MOTION never clears when the room is empty | sensitivity down (raises `contact_thr`), or `WIFEYE_BASE_ALPHA` faster (smaller) |
+| MOTION never clears when the room is empty | recalibrate while standing still (re-learns the floor), then sensitivity down, then `WIFEYE_BASE_ALPHA` faster (smaller) |
 | Blips jitter around the dial | `s_cluster_thr` up (fewer, stronger runs) |
 | Only one blip for two people | expected: near-equal path lengths share a band |
 | Clicks/baseline never settles | check RSSI in the stream: below ~−85 dBm frames are too weak |

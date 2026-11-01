@@ -67,8 +67,9 @@ Or grab `wifeye.fap` from the release page.
 
 ### 3. Use
 
-**Apps → GPIO → WiFi Eye**. Stand still for ~10 s after power-up: that window
-is the baseline the firmware compares against.
+**Apps → GPIO → WiFi Eye**. Stand still for ~3 s after power-up: the firmware
+locks a baseline and measures this room's idle noise floor in that window, then
+gates presence above it.
 
 | Key | Action |
 |-----|--------|

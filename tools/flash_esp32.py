@@ -149,7 +149,7 @@ def main():
             "download mode - press BOOT/RESET and rerun. Leave the bridge with Back "
             "> Exit on the Flipper if you want the CLI back"
         )
-    print("\nFlashed. Tap RESET on the devboard, then open the Wifeye app.")
+    print("\nFlashed. Tap RESET on the devboard, then open the WiFi Eye app.")
     print("The bridge is still open: Back > Exit on the Flipper, then run the app.")
 
 

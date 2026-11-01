@@ -44,7 +44,13 @@
 #define WIFEYE_TICK_MS 50 /* 20 Hz motion stream */
 #define WIFEYE_HELLO_TICKS 40 /* hello every 2 s */
 #define WIFEYE_RATE_WINDOW_TICKS 20 /* frame rate window: 1 s */
-#define WIFEYE_PRESENCE_TICKS 8 /* >thr/2 for 400 ms => presence */
+#define WIFEYE_PRESENCE_TICKS 8 /* >gate for 400 ms => presence */
+/* The idle floor is not a constant: it depends on the AP we landed on, its
+ * RSSI and the room's static multipath. Three seconds of quiet boot measure
+ * it, and the gate sits above whatever this room actually produces. */
+#define WIFEYE_FLOOR_TICKS 60 /* 3 s at 20 Hz */
+#define WIFEYE_FLOOR_DIV 4 /* learned floor + 25% */
+#define WIFEYE_GATE_MAX 900 /* never learn a gate that mutes the sensor */
 
 #define WIFEYE_MOTION_GAIN 12
 #define WIFEYE_BASE_ALPHA 16 /* baseline follow: 1/16 per quiet frame */
@@ -62,7 +68,6 @@ static int16_t s_base[WIFEYE_MAX_SUBCARRIERS];
 static int16_t s_dev[WIFEYE_MAX_SUBCARRIERS];
 static uint8_t s_valid[WIFEYE_MAX_SUBCARRIERS];
 static uint8_t s_n_valid;
-static uint8_t s_base_n;
 static bool s_base_ready;
 static uint16_t s_motion_ema;
 static int8_t s_rssi;
@@ -77,9 +82,11 @@ static uint8_t s_sensitivity = 5;
 static uint16_t s_presence_ticks;
 static bool s_presence;
 static uint32_t s_rate_frames;
-static uint32_t s_rate_last_frames;
 static uint8_t s_rate;
 static uint8_t s_flags;
+static uint16_t s_gate; /* motion threshold for presence and blips */
+static uint16_t s_floor; /* highest idle motion seen while learning */
+static uint8_t s_floor_ticks;
 static uint32_t s_ticks;
 
 static uart_port_t s_uart = WIFEYE_UART_PORT;
@@ -118,12 +125,12 @@ static void csi_rx_cb(void* ctx, wifi_csi_info_t* info) {
     bool ready = s_base_ready;
     portEXIT_CRITICAL(&s_mux);
 
-    uint8_t n = (uint8_t)(info->len / 2);
-    if (n > WIFEYE_MAX_SUBCARRIERS) n = WIFEYE_MAX_SUBCARRIERS;
-    if (n != s_base_n) {
-        s_base_n = n;
-        ready = false;
-    }
+    /* One frame geometry only. A 20 MHz frame carries 64 subcarriers; HT40
+     * frames carry 128, and their first 64 are a different chunk of the
+     * band, so mixing the two feeds alien magnitudes into the same baseline
+     * and the deviation turns into permanent fake motion. */
+    if (info->len != WIFEYE_MAX_SUBCARRIERS * 2) return;
+    uint8_t n = WIFEYE_MAX_SUBCARRIERS;
 
     for (uint8_t i = 0; i < n; i++) {
         int ci = info->buf[2 * i];
@@ -184,7 +191,7 @@ static void csi_rx_cb(void* ctx, wifi_csi_info_t* info) {
      * to draw, and weak runs just add jitter to the display. Gated at the
      * same level as presence (thr/2) so the blips and the presence pill can
      * never disagree; measured idle floor is ~110 at sens 5 (thr 400). */
-    if (s_motion_ema < s_contact_thr / 2) res.count = 0;
+    if (s_motion_ema < s_gate) res.count = 0;
     s_clusters = res;
     portEXIT_CRITICAL(&s_mux);
 }
@@ -193,6 +200,9 @@ static void calibrate(void) {
     portENTER_CRITICAL(&s_mux);
     s_base_ready = false;
     s_motion_ema = 0;
+    s_floor = 0;
+    s_floor_ticks = 0;
+    s_gate = (uint16_t)(s_contact_thr / 2);
     portEXIT_CRITICAL(&s_mux);
 }
 
@@ -200,8 +210,12 @@ static void set_sensitivity(uint8_t sens) {
     if (sens > 10) sens = 10;
     s_sensitivity = sens;
     s_contact_thr = (uint16_t)(600 - sens * 40);
+    s_gate = (uint16_t)(s_contact_thr / 2);
     /* High sensitivity -> lower bar for a bin to count as moving. */
     s_cluster_thr = (uint16_t)(24 - sens * 2);
+    /* Re-learn the idle floor: the new sensitivity changes every threshold. */
+    s_floor = 0;
+    s_floor_ticks = 0;
 }
 
 /* -------------------------------------------------------------- channel -- */
@@ -291,8 +305,25 @@ static void tick_cb(void* arg) {
     frames = s_frames;
     portEXIT_CRITICAL(&s_mux);
 
+    /* Learn the idle floor while nothing is happening, then keep the gate
+     * above it. A quiet room can sit at 220 on a weak AP; a fixed gate would
+     * report presence forever. */
+    if (s_base_ready && s_floor_ticks < WIFEYE_FLOOR_TICKS) {
+        if (motion > s_floor) s_floor = motion;
+        s_floor_ticks++;
+    }
+    uint16_t gate = (uint16_t)(s_contact_thr / 2);
+    if (s_floor_ticks >= WIFEYE_FLOOR_TICKS) {
+        uint16_t learned = (uint16_t)(s_floor + s_floor / WIFEYE_FLOOR_DIV);
+        if (learned > WIFEYE_GATE_MAX) learned = WIFEYE_GATE_MAX;
+        if (learned > gate) gate = learned;
+    }
+    portENTER_CRITICAL(&s_mux);
+    s_gate = gate;
+    portEXIT_CRITICAL(&s_mux);
+
     /* Presence hysteresis. */
-    if (motion > s_contact_thr / 2) {
+    if (motion > gate) {
         if (s_presence_ticks < WIFEYE_PRESENCE_TICKS) s_presence_ticks++;
     } else {
         if (s_presence_ticks) s_presence_ticks--;
