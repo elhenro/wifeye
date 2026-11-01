@@ -1,4 +1,4 @@
-# WiFi Eye 🛜👁️
+# wifeye 🛜👁️
 
 Passive motion radar for the Flipper Zero and its Wi-Fi devboard. The ESP32
 reads 802.11 channel state information (CSI) - the per-subcarrier amplitude of
