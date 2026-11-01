@@ -6,6 +6,8 @@
 #   ./build.sh fw            build the ESP32 firmware (default target esp32s2)
 #   ./build.sh flash-fw [PORT]  flash the ESP32 (USB-C on the devboard, or a
 #                               USB-TTL adapter on GPIO43/44)
+#   ./build.sh install       push the .fap and the ESP32 images to the SD card
+#                            (for the on-device flasher)
 #   ./build.sh test          host smoke test for the wire protocol
 #   ./build.sh all           app + fw + test
 #   ./build.sh clean
@@ -62,6 +64,21 @@ run_tests() {
     cc -std=c11 -Wall -Wextra -Werror -O1 \
         tools/test_cluster.c -o /tmp/wifeye_cluster_test
     /tmp/wifeye_cluster_test
+    cc -std=c11 -Wall -Wextra -Werror -O1 \
+        tools/test_esp_rom.c -o /tmp/wifeye_esp_rom_test
+    /tmp/wifeye_esp_rom_test
+}
+
+install_all() {
+    ensure_venv
+    build_app
+    local py="$VENV/bin/python"
+    "$py" tools/install_fap.py flipper/dist/wifeye.fap --no-launch
+    for f in bootloader/bootloader.bin partition_table/partition-table.bin wifeye.bin; do
+        "$py" tools/install_fap.py "esp32/build/$f" --no-launch \
+            -d "/ext/apps_data/wifeye/$(basename "$f")"
+    done
+    echo "installed: fap + /ext/apps_data/wifeye/{bootloader,partition-table,wifeye}.bin"
 }
 
 find_port() {
@@ -92,6 +109,7 @@ flash_fw() {
 case "${1:-all}" in
 app) build_app ;;
 install-app) install_app ;;
+install) install_all ;;
 fw) build_fw ;;
 flash-fw) shift || true; flash_fw "${1:-}" ;;
 test)

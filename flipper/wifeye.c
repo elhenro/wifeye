@@ -4,7 +4,8 @@
  * Draws a PPI-style radar fed by CSI motion frames from the WiFi devboard
  * over USART (Flipper pins 13/14 <-> ESP32 UART0).
  *
- * Keys:  Up/Down = sensitivity, OK = recalibrate, Back = exit.
+ * Keys:  Up/Down = sensitivity, OK = recalibrate, Back = exit,
+ *        Left = flash ESP32 firmware from SD (apps_data/wifeye).
  */
 
 #include <furi.h>
@@ -18,6 +19,7 @@
 #include <notification/notification_messages.h>
 
 #include "protocol.h"
+#include "flash.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846f
@@ -36,8 +38,8 @@
 #define WIFEYE_VIBRO_GAP_MS 700
 
 #define WIFEYE_RADAR_CX 64
-#define WIFEYE_RADAR_CY 32
-#define WIFEYE_RADAR_R 21
+#define WIFEYE_RADAR_CY 29
+#define WIFEYE_RADAR_R 17
 
 typedef struct {
     uint8_t pos; /* 0..255 across the band, from the firmware */
@@ -47,6 +49,13 @@ typedef struct {
     bool used;
 } WifeyeTrack;
 
+typedef enum {
+    WifeyeScreenRadar,
+    WifeyeScreenMenu,
+    WifeyeScreenFlash,
+    WifeyeScreenInfo,
+} WifeyeScreen;
+
 typedef struct {
     FuriMessageQueue* queue;
     ViewPort* view_port;
@@ -55,6 +64,9 @@ typedef struct {
     FuriHalSerialHandle* serial;
     Expansion* expansion;
     WifeyeParser parser;
+    WifeyeFlasher* flasher;
+    WifeyeScreen screen;
+    uint8_t menu_index;
 
     /* ISR -> main thread ring buffer. */
     uint8_t rx_buf[WIFEYE_RX_RING];
@@ -309,10 +321,7 @@ static void wifeye_draw_no_link(Canvas* canvas, WifeyeApp* app) {
     canvas_draw_str_aligned(canvas, 64, 55, AlignCenter, AlignCenter, hint);
 }
 
-static void wifeye_draw_callback(Canvas* canvas, void* context) {
-    WifeyeApp* app = context;
-    uint32_t now = furi_get_tick();
-
+static void wifeye_draw_main(Canvas* canvas, WifeyeApp* app, uint32_t now) {
     canvas_clear(canvas);
     canvas_set_font(canvas, FontSecondary);
     canvas_set_color(canvas, ColorBlack);
@@ -349,12 +358,89 @@ static void wifeye_draw_callback(Canvas* canvas, void* context) {
             snprintf(line, sizeof(line), "%u moving", live);
         }
     }
-    canvas_draw_str_aligned(canvas, WIFEYE_RADAR_CX, 58, AlignCenter, AlignCenter, line);
+    canvas_draw_str_aligned(canvas, WIFEYE_RADAR_CX, 52, AlignCenter, AlignCenter, line);
 
     wifeye_draw_no_link(canvas, app);
+
+    canvas_set_color(canvas, ColorBlack);
+    canvas_draw_str_aligned(canvas, 64, 62, AlignCenter, AlignCenter, "LEFT menu  OK calibrate");
+}
+
+static const char* const wifeye_menu_items[] = {"Radar", "Flash firmware", "Info / help"};
+#define WIFEYE_MENU_COUNT ((uint8_t)(sizeof(wifeye_menu_items) / sizeof(wifeye_menu_items[0])))
+
+static void wifeye_draw_menu(Canvas* canvas, WifeyeApp* app) {
+    canvas_clear(canvas);
+    canvas_set_color(canvas, ColorBlack);
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str(canvas, 2, 9, "WIFI EYE");
+
+    for (uint8_t i = 0; i < WIFEYE_MENU_COUNT; i++) {
+        int y = 20 + (int)i * 14;
+        if (i == app->menu_index) {
+            canvas_draw_rbox(canvas, 2, y, 124, 12, 2);
+            canvas_set_color(canvas, ColorWhite);
+            canvas_draw_str(canvas, 8, y + 9, wifeye_menu_items[i]);
+            canvas_set_color(canvas, ColorBlack);
+        } else {
+            canvas_draw_str(canvas, 8, y + 9, wifeye_menu_items[i]);
+        }
+    }
+}
+
+static void wifeye_draw_info(Canvas* canvas, WifeyeApp* app) {
+    canvas_clear(canvas);
+    canvas_set_color(canvas, ColorBlack);
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str(canvas, 2, 9, "HOW IT WORKS");
+
+    char line[40];
+    snprintf(
+        line,
+        sizeof(line),
+        "%.18s %u.%u",
+        wifeye_chip_label(app->chip),
+        app->fw_major,
+        app->fw_minor);
+    const char* rows[] = {
+        "Passive WiFi CSI radar.",
+        "No camera, no IR: it reads",
+        "channel state on the 2.4 GHz",
+        "band and reports movement.",
+        line,
+        "UART 13/14 @115200, 20 Hz",
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        canvas_draw_str(canvas, 2, 18 + (int)i * 7, rows[i]);
+    }
+    canvas_draw_str_aligned(canvas, 64, 62, AlignCenter, AlignCenter, "BACK");
+}
+
+static void wifeye_draw_callback(Canvas* canvas, void* context) {
+    WifeyeApp* app = context;
+    uint32_t now = furi_get_tick();
+
+    switch (app->screen) {
+    case WifeyeScreenMenu:
+        wifeye_draw_menu(canvas, app);
+        break;
+    case WifeyeScreenFlash:
+        wifeye_flasher_draw(canvas, app->flasher);
+        break;
+    case WifeyeScreenInfo:
+        wifeye_draw_info(canvas, app);
+        break;
+    case WifeyeScreenRadar:
+    default:
+        wifeye_draw_main(canvas, app, now);
+        break;
+    }
 }
 
 /* ---------------------------------------------------------------- input */
+
+static void wifeye_serial_start(WifeyeApp* app);
+static void wifeye_serial_stop(WifeyeApp* app);
 
 static void wifeye_input_callback(InputEvent* event, void* context) {
     WifeyeApp* app = context;
@@ -362,12 +448,73 @@ static void wifeye_input_callback(InputEvent* event, void* context) {
     furi_message_queue_put(app->queue, &ev, 0);
 }
 
-static void wifeye_handle_input(WifeyeApp* app, const WifeyeInputEvent* ev) {
+static void wifeye_handle_flash_input(WifeyeApp* app, const WifeyeInputEvent* ev) {
+    if (ev->type != InputTypePress) return;
+
+    if (ev->key == InputKeyBack) {
+        if (wifeye_flasher_busy(app->flasher)) return;
+        app->screen = WifeyeScreenMenu;
+        wifeye_serial_start(app);
+        return;
+    }
+
+    if (ev->key == InputKeyOk) {
+        if (wifeye_flasher_busy(app->flasher)) return;
+        wifeye_flasher_refresh(app->flasher);
+        if (!wifeye_flasher_files_ready(app->flasher)) {
+            notification_message(app->notifications, &sequence_error);
+            return;
+        }
+        /* The ROM loader owns the USART for the whole flash. */
+        wifeye_serial_stop(app);
+        app->link_ok = false;
+        app->presence = false;
+        wifeye_flasher_start(app->flasher);
+    }
+}
+
+static void wifeye_handle_menu_input(WifeyeApp* app, const WifeyeInputEvent* ev) {
     if (ev->type != InputTypePress && ev->type != InputTypeRepeat) return;
 
+    if (ev->key == InputKeyBack) {
+        app->screen = WifeyeScreenRadar;
+        return;
+    }
+    if (ev->type != InputTypePress) return;
+
+    if (ev->key == InputKeyUp) {
+        app->menu_index = (app->menu_index + WIFEYE_MENU_COUNT - 1) % WIFEYE_MENU_COUNT;
+    } else if (ev->key == InputKeyDown) {
+        app->menu_index = (app->menu_index + 1) % WIFEYE_MENU_COUNT;
+    } else if (ev->key == InputKeyOk) {
+        switch (app->menu_index) {
+        case 0:
+            app->screen = WifeyeScreenRadar;
+            break;
+        case 1:
+            /* Free the USART so the flasher can take it on OK. */
+            wifeye_serial_stop(app);
+            app->link_ok = false;
+            app->presence = false;
+            wifeye_flasher_refresh(app->flasher);
+            app->screen = WifeyeScreenFlash;
+            break;
+        default:
+            app->screen = WifeyeScreenInfo;
+            break;
+        }
+    }
+}
+
+static void wifeye_handle_main_input(WifeyeApp* app, const WifeyeInputEvent* ev) {
     switch (ev->key) {
     case InputKeyBack:
+        if (ev->type != InputTypePress) break;
         app->running = false;
+        break;
+    case InputKeyLeft:
+        if (ev->type != InputTypePress) break;
+        app->screen = WifeyeScreenMenu;
         break;
     case InputKeyOk:
         if (ev->type != InputTypePress) break;
@@ -390,7 +537,46 @@ static void wifeye_handle_input(WifeyeApp* app, const WifeyeInputEvent* ev) {
     }
 }
 
+static void wifeye_handle_input(WifeyeApp* app, const WifeyeInputEvent* ev) {
+    switch (app->screen) {
+    case WifeyeScreenMenu:
+        wifeye_handle_menu_input(app, ev);
+        break;
+    case WifeyeScreenFlash:
+        wifeye_handle_flash_input(app, ev);
+        break;
+    case WifeyeScreenInfo:
+        if (ev->type == InputTypePress && ev->key == InputKeyBack) app->screen = WifeyeScreenMenu;
+        break;
+    case WifeyeScreenRadar:
+    default:
+        wifeye_handle_main_input(app, ev);
+        break;
+    }
+}
+
 /* ----------------------------------------------------------------- UART */
+
+static void wifeye_serial_rx_callback(
+    FuriHalSerialHandle* handle,
+    FuriHalSerialRxEvent event,
+    void* context);
+
+static void wifeye_serial_start(WifeyeApp* app) {
+    if (app->serial) return;
+    app->serial = furi_hal_serial_control_acquire(FuriHalSerialIdUsart);
+    if (!app->serial) return;
+    furi_hal_serial_init(app->serial, 230400);
+    furi_hal_serial_async_rx_start(app->serial, wifeye_serial_rx_callback, app, false);
+}
+
+static void wifeye_serial_stop(WifeyeApp* app) {
+    if (!app->serial) return;
+    furi_hal_serial_async_rx_stop(app->serial);
+    furi_hal_serial_deinit(app->serial);
+    furi_hal_serial_control_release(app->serial);
+    app->serial = NULL;
+}
 
 static void wifeye_serial_rx_callback(
     FuriHalSerialHandle* handle,
@@ -438,11 +624,8 @@ int32_t wifeye_app(void* p) {
     app->expansion = furi_record_open(RECORD_EXPANSION);
     expansion_disable(app->expansion);
 
-    app->serial = furi_hal_serial_control_acquire(FuriHalSerialIdUsart);
-    if (app->serial) {
-        furi_hal_serial_init(app->serial, 230400);
-        furi_hal_serial_async_rx_start(app->serial, wifeye_serial_rx_callback, app, false);
-    }
+    app->flasher = wifeye_flasher_alloc();
+    wifeye_serial_start(app);
 
     while (app->running) {
         WifeyeInputEvent ev;
@@ -460,11 +643,8 @@ int32_t wifeye_app(void* p) {
         view_port_update(app->view_port);
     }
 
-    if (app->serial) {
-        furi_hal_serial_async_rx_stop(app->serial);
-        furi_hal_serial_deinit(app->serial);
-        furi_hal_serial_control_release(app->serial);
-    }
+    wifeye_serial_stop(app);
+    wifeye_flasher_free(app->flasher);
     expansion_enable(app->expansion);
     furi_record_close(RECORD_EXPANSION);
 
