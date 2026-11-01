@@ -1,0 +1,61 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Protocol + clustering tests
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O1 tools/test_protocol.c -o /tmp/test_protocol
+          /tmp/test_protocol
+          cc -std=c11 -Wall -Wextra -Werror -O1 tools/test_cluster.c -o /tmp/test_cluster
+          /tmp/test_cluster
+
+  fap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ufbt
+        run: pip install ufbt
+      - name: Build FAP against SDK 1.4.3 (API 87)
+        # Pinning the older SDK keeps the FAP loadable on stock 1.4.x and on
+        # Momentum dev; a newer SDK builds a FAP older firmware rejects.
+        run: |
+          cd flipper
+          curl -sL -o /tmp/f7-sdk.zip \
+            https://update.flipperzero.one/builds/firmware/1.4.3/flipper-z-f7-sdk-1.4.3.zip
+          ufbt update -t f7 --local /tmp/f7-sdk.zip
+          ufbt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wifeye-fap
+          path: flipper/dist/*.fap
+
+  firmware:
+    runs-on: ubuntu-latest
+    container: espressif/idf:release-v5.4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ESP32-S2 firmware
+        run: |
+          . "$IDF_PATH/export.sh"
+          cd esp32
+          idf.py set-target esp32s2
+          idf.py build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wifeye-firmware
+          path: |
+            esp32/build/bootloader/bootloader.bin
+            esp32/build/partition_table/partition-table.bin
+            esp32/build/wifeye.bin

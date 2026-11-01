@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install a Flipper .fap over USB using the CLI storage protocol.
 
-  tools/install_fap.py <file.fap> [-p PORT] [-d /ext/apps/GPIO/heartbeat.fap]
+  tools/install_fap.py <file.fap> [-p PORT] [-d /ext/apps/GPIO/wifeye.fap]
 
 The Flipper must be connected over USB and not claimed by qFlipper.
 Works with stock, Momentum and other firmware that exposes the
@@ -50,8 +50,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("fap")
     ap.add_argument("-p", "--port")
-    ap.add_argument("-d", "--dest", default="/ext/apps/GPIO/heartbeat.fap")
-    ap.add_argument("-n", "--name", default="Heartbeat", help="app name to launch")
+    ap.add_argument("-d", "--dest", default="/ext/apps/GPIO/wifeye.fap")
+    ap.add_argument("-n", "--name", default="", help="app id/path to launch (default: dest)")
     ap.add_argument("--no-launch", action="store_true")
     args = ap.parse_args()
 
@@ -92,7 +92,8 @@ def main():
 
         if not args.no_launch:
             time.sleep(0.5)
-            print(cli(ser, f"loader open {args.name}").decode(errors="replace").strip())
+            launch = args.name or args.dest
+            print(cli(ser, f"loader open {launch}").decode(errors="replace").strip())
 
 
 if __name__ == "__main__":

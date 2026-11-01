@@ -1,10 +1,12 @@
 /*
- * Heartbeat - ESP32 firmware.
+ * Wifeye - ESP32 firmware.
  *
- * Passive WiFi CSI motion sensor: hops onto the busiest 2.4 GHz channel,
- * sniffs management frames (beacons/probes), and streams a motion intensity
- * derived from channel-state-information amplitude deviations to the
- * Flipper over UART.
+ * Passive WiFi CSI motion sensor: hops onto the busiest 2.4 GHz channel and
+ * sniffs every frame it can decode (CSI fires once per received frame, so
+ * management frames alone would cap the sample rate), then streams a motion
+ * intensity derived from channel-state-information amplitude deviations to
+ * the Flipper over UART. Perturbed subcarriers are grouped into runs so the
+ * display can show several movers at once instead of one aggregate number.
  *
  * Tested on the official Flipper Zero WiFi devboard (ESP32-S2-WROVER,
  * UART0 on GPIO43/GPIO44, 4 MB flash). The CSI API is the generic ESP-IDF
@@ -12,9 +14,9 @@
  * the UART pin block below is S2-specific.
  *
  * Tuning knobs, in order of usefulness:
- *   HB_MOTION_GAIN   - overall sensitivity of the intensity scale
- *   HB_BASE_ALPHA    - how fast the no-motion baseline re-learns the room
- *   HB_CONTACT_THR   - default event threshold (0..10 sensitivity overrides)
+ *   WIFEYE_MOTION_GAIN   - overall sensitivity of the intensity scale
+ *   WIFEYE_BASE_ALPHA    - how fast the no-motion baseline re-learns the room
+ *   s_cluster_thr    - per-subcarrier deviation that counts as movement
  */
 
 #include <stdbool.h>
@@ -31,40 +33,47 @@
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 
+#include "wifeye_cluster.h"
 #include "protocol.h"
 
-#define HB_UART_PORT UART_NUM_0
-#define HB_UART_BAUD 230400
-#define HB_UART_RX_BUF 512
-#define HB_UART_TX_BUF 2048
+#define WIFEYE_UART_PORT UART_NUM_0
+#define WIFEYE_UART_BAUD 230400
+#define WIFEYE_UART_RX_BUF 512
+#define WIFEYE_UART_TX_BUF 2048
 
-#define HB_TICK_MS 50 /* 20 Hz motion stream */
-#define HB_HELLO_TICKS 40 /* hello every 2 s */
-#define HB_RATE_WINDOW_TICKS 20 /* frame rate window: 1 s */
-#define HB_PRESENCE_TICKS 8 /* >thr/2 for 400 ms => presence */
+#define WIFEYE_TICK_MS 50 /* 20 Hz motion stream */
+#define WIFEYE_HELLO_TICKS 40 /* hello every 2 s */
+#define WIFEYE_RATE_WINDOW_TICKS 20 /* frame rate window: 1 s */
+#define WIFEYE_PRESENCE_TICKS 8 /* >thr/2 for 400 ms => presence */
 
-#define HB_MOTION_GAIN 12
-#define HB_BASE_ALPHA 16 /* baseline follow: 1/16 per quiet frame */
-#define HB_BASE_QUIET_DEV 6 /* adapt baseline only below 6% deviation */
-#define HB_COOLDOWN_US 900000
-#define HB_MAX_SUBCARRIERS 64
+#define WIFEYE_MOTION_GAIN 12
+#define WIFEYE_BASE_ALPHA 16 /* baseline follow: 1/16 per quiet frame */
+#define WIFEYE_BASE_QUIET_DEV 6 /* adapt baseline only below 6% deviation */
+#define WIFEYE_MAX_SUBCARRIERS WIFEYE_CLUSTER_MAX_SUB
+/* Null and guard subcarriers come back with magnitude ~0, where a percent
+ * deviation is pure division noise. Only bins with a real signal enter the
+ * mean and the cluster scan. */
+#define WIFEYE_MIN_MAG 8
 
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* CSI callback state (WiFi task), motion math happens there. */
-static int16_t s_base[HB_MAX_SUBCARRIERS];
+static int16_t s_base[WIFEYE_MAX_SUBCARRIERS];
+static int16_t s_dev[WIFEYE_MAX_SUBCARRIERS];
+static uint8_t s_valid[WIFEYE_MAX_SUBCARRIERS];
+static uint8_t s_n_valid;
 static uint8_t s_base_n;
 static bool s_base_ready;
 static uint16_t s_motion_ema;
 static int8_t s_rssi;
 static uint32_t s_frames;
 static bool s_csi_supported;
+static WifeyeClusterResult s_clusters; /* guarded by s_mux */
 
 /* Timer task state. */
 static uint16_t s_contact_thr = 400;
+static uint16_t s_cluster_thr = 14;
 static uint8_t s_sensitivity = 5;
-static uint16_t s_peak;
-static uint64_t s_last_contact_us;
 static uint16_t s_presence_ticks;
 static bool s_presence;
 static uint32_t s_rate_frames;
@@ -73,28 +82,28 @@ static uint8_t s_rate;
 static uint8_t s_flags;
 static uint32_t s_ticks;
 
-static uart_port_t s_uart = HB_UART_PORT;
+static uart_port_t s_uart = WIFEYE_UART_PORT;
 static QueueHandle_t s_uart_queue;
 
-static uint8_t s_tx_buf[HB_MAX_PAYLOAD + HB_FRAME_OVERHEAD];
+static uint8_t s_tx_buf[WIFEYE_MAX_PAYLOAD + WIFEYE_FRAME_OVERHEAD];
 
 static uint8_t s_chip_len;
-static char s_chip[HB_CHIP_NAME_MAX];
+static char s_chip[WIFEYE_CHIP_NAME_MAX];
 
 static void send_frame(uint8_t type, const uint8_t* payload, uint8_t len) {
-    size_t n = hb_encode(s_tx_buf, type, payload, len);
+    size_t n = wifeye_encode(s_tx_buf, type, payload, len);
     if (n) uart_write_bytes(s_uart, (const char*)s_tx_buf, n);
 }
 
 static void send_hello(void) {
-    uint8_t pl[HB_HELLO_FIXED_SIZE + HB_CHIP_NAME_MAX];
-    pl[0] = HB_PROTO_VERSION_MAJOR;
-    pl[1] = HB_PROTO_VERSION_MINOR;
+    uint8_t pl[WIFEYE_HELLO_FIXED_SIZE + WIFEYE_CHIP_NAME_MAX];
+    pl[0] = WIFEYE_PROTO_VERSION_MAJOR;
+    pl[1] = WIFEYE_PROTO_VERSION_MINOR;
     pl[2] = s_sensitivity;
     pl[3] = s_csi_supported ? 1 : 0;
     pl[4] = s_chip_len;
     memcpy(&pl[5], s_chip, s_chip_len);
-    send_frame(HbMsgHello, pl, (uint8_t)(HB_HELLO_FIXED_SIZE + s_chip_len));
+    send_frame(WifeyeMsgHello, pl, (uint8_t)(WIFEYE_HELLO_FIXED_SIZE + s_chip_len));
 }
 
 /* ------------------------------------------------------------------ CSI -- */
@@ -110,13 +119,12 @@ static void csi_rx_cb(void* ctx, wifi_csi_info_t* info) {
     portEXIT_CRITICAL(&s_mux);
 
     uint8_t n = (uint8_t)(info->len / 2);
-    if (n > HB_MAX_SUBCARRIERS) n = HB_MAX_SUBCARRIERS;
+    if (n > WIFEYE_MAX_SUBCARRIERS) n = WIFEYE_MAX_SUBCARRIERS;
     if (n != s_base_n) {
         s_base_n = n;
         ready = false;
     }
 
-    int32_t dev_sum = 0;
     for (uint8_t i = 0; i < n; i++) {
         int ci = info->buf[2 * i];
         int cq = info->buf[2 * i + 1];
@@ -124,33 +132,60 @@ static void csi_rx_cb(void* ctx, wifi_csi_info_t* info) {
 
         if (!ready) {
             s_base[i] = (int16_t)mag;
+            s_valid[i] = (uint8_t)(mag >= WIFEYE_MIN_MAG);
+            s_dev[i] = 0;
+            continue;
+        }
+
+        if (!s_valid[i]) {
+            s_dev[i] = 0;
             continue;
         }
 
         int32_t ref = s_base[i] + 8;
         int32_t diff = mag - s_base[i];
-        dev_sum += (diff < 0 ? -diff : diff) * 100 / ref;
+        int32_t pct = diff * 100 / ref;
+        if (pct > 32767) pct = 32767;
+        if (pct < -32768) pct = -32768;
+        s_dev[i] = (int16_t)pct;
 
         if (diff < 0) diff = -diff;
-        if (diff * 100 < ref * HB_BASE_QUIET_DEV) {
-            s_base[i] = (int16_t)(s_base[i] + (mag - s_base[i]) / HB_BASE_ALPHA);
+        if (diff * 100 < ref * WIFEYE_BASE_QUIET_DEV) {
+            s_base[i] = (int16_t)(s_base[i] + (mag - s_base[i]) / WIFEYE_BASE_ALPHA);
         }
     }
 
     if (!ready) {
+        uint8_t valid = 0;
+        for (uint8_t k = 0; k < n; k++) valid += s_valid[k] ? 1u : 0u;
+        if (valid < 8) return; /* frame too damaged to learn a baseline from */
+        s_n_valid = valid;
+
         portENTER_CRITICAL(&s_mux);
         s_base_ready = true;
+        s_clusters.count = 0;
+        s_clusters.dev_sum = 0;
         portEXIT_CRITICAL(&s_mux);
         return;
     }
 
-    int32_t mean = dev_sum / n; /* percent deviation from baseline */
-    int32_t raw = mean * HB_MOTION_GAIN;
+    /* Group the perturbed bins: each run is one reflector's fingerprint. */
+    WifeyeClusterResult res;
+    wifeye_cluster_scan(s_dev, n, s_cluster_thr, &res);
+
+    int32_t mean = (int32_t)(res.dev_sum / s_n_valid); /* percent deviation, valid bins only */
+    int32_t raw = mean * WIFEYE_MOTION_GAIN;
     if (raw > 1000) raw = 1000;
     if (raw < 0) raw = 0;
 
     portENTER_CRITICAL(&s_mux);
     s_motion_ema = (uint16_t)((s_motion_ema * 3 + raw) / 4);
+    /* Blips only exist for actual movement: a quiet band has no reflectors
+     * to draw, and weak runs just add jitter to the display. Gated at the
+     * same level as presence (thr/2) so the blips and the presence pill can
+     * never disagree; measured idle floor is ~110 at sens 5 (thr 400). */
+    if (s_motion_ema < s_contact_thr / 2) res.count = 0;
+    s_clusters = res;
     portEXIT_CRITICAL(&s_mux);
 }
 
@@ -165,6 +200,8 @@ static void set_sensitivity(uint8_t sens) {
     if (sens > 10) sens = 10;
     s_sensitivity = sens;
     s_contact_thr = (uint16_t)(600 - sens * 40);
+    /* High sensitivity -> lower bar for a bin to count as moving. */
+    s_cluster_thr = (uint16_t)(24 - sens * 2);
 }
 
 /* -------------------------------------------------------------- channel -- */
@@ -181,17 +218,25 @@ static uint8_t pick_channel(void) {
     wifi_ap_record_t* recs = calloc(count, sizeof(wifi_ap_record_t));
     if (!recs) return 6;
 
+    /* Busiest channel wins, but a weak AP is useless: CSI from a -88 dBm
+     * beacon is mostly noise, so stronger APs are weighted in. */
     uint8_t best = 6;
-    uint8_t best_count = 0;
+    int best_score = -1000;
     if (esp_wifi_scan_get_ap_records(&count, recs) == ESP_OK) {
         uint8_t per_channel[14] = {0};
+        int8_t best_rssi[14];
+        for (uint8_t ch = 0; ch < 14; ch++) best_rssi[ch] = -128;
         for (uint16_t i = 0; i < count; i++) {
             uint8_t ch = recs[i].primary;
-            if (ch >= 1 && ch <= 13) per_channel[ch]++;
+            if (ch < 1 || ch > 13) continue;
+            per_channel[ch]++;
+            if (recs[i].rssi > best_rssi[ch]) best_rssi[ch] = recs[i].rssi;
         }
         for (uint8_t ch = 1; ch <= 13; ch++) {
-            if (per_channel[ch] > best_count) {
-                best_count = per_channel[ch];
+            if (!per_channel[ch]) continue;
+            int score = per_channel[ch] * 20 + (best_rssi[ch] + 100);
+            if (score > best_score) {
+                best_score = score;
                 best = ch;
             }
         }
@@ -205,29 +250,39 @@ static uint8_t pick_channel(void) {
 static void send_motion(void) {
     uint16_t motion;
     int8_t rssi;
-    uint32_t frames;
+    uint8_t count;
+    WifeyeCluster list[WIFEYE_CLUSTER_MAX];
     portENTER_CRITICAL(&s_mux);
     motion = s_motion_ema;
     rssi = s_rssi;
-    frames = s_frames;
+    count = s_clusters.count;
+    memcpy(list, s_clusters.list, sizeof(list));
     portEXIT_CRITICAL(&s_mux);
 
-    uint8_t pl[HB_MOTION_PAYLOAD_SIZE];
-    hb_put_u16(&pl[0], motion);
-    pl[2] = (uint8_t)rssi;
-    pl[3] = s_presence ? 1 : 0;
-    pl[4] = s_rate;
-    uint8_t flags = s_flags;
-    if (s_base_ready) flags |= HB_FLAG_CALIBRATED;
-    pl[5] = flags;
-    send_frame(HbMsgMotion, pl, sizeof(pl));
+    if (count > WIFEYE_TARGETS_MAX) count = WIFEYE_TARGETS_MAX;
 
-    (void)frames;
+    uint8_t pl[WIFEYE_MOTION_PAYLOAD_MAX];
+    wifeye_put_u16(&pl[0], motion);
+    pl[2] = (uint8_t)rssi;
+    pl[3] = s_rate;
+    uint8_t flags = s_flags;
+    if (s_base_ready) flags |= WIFEYE_FLAG_CALIBRATED;
+    if (s_presence) flags |= WIFEYE_FLAG_PRESENCE;
+    pl[4] = flags;
+    pl[5] = count;
+
+    for (uint8_t i = 0; i < count; i++) {
+        uint8_t o = (uint8_t)(WIFEYE_MOTION_FIXED_SIZE + i * WIFEYE_TARGET_SIZE);
+        pl[o] = list[i].pos;
+        pl[o + 1] = list[i].width;
+        wifeye_put_u16(&pl[o + 2], list[i].energy);
+    }
+
+    send_frame(WifeyeMsgMotion, pl, (uint8_t)(WIFEYE_MOTION_FIXED_SIZE + count * WIFEYE_TARGET_SIZE));
 }
 
 static void tick_cb(void* arg) {
     (void)arg;
-    uint64_t now_us = esp_timer_get_time();
 
     uint16_t motion;
     uint32_t frames;
@@ -238,49 +293,33 @@ static void tick_cb(void* arg) {
 
     /* Presence hysteresis. */
     if (motion > s_contact_thr / 2) {
-        if (s_presence_ticks < HB_PRESENCE_TICKS) s_presence_ticks++;
+        if (s_presence_ticks < WIFEYE_PRESENCE_TICKS) s_presence_ticks++;
     } else {
         if (s_presence_ticks) s_presence_ticks--;
     }
-    s_presence = s_presence_ticks >= HB_PRESENCE_TICKS;
-
-    /* Contact = rate limited rising event above the threshold. Peak is the
-     * strongest sample seen since the previous event. */
-    if (motion > s_contact_thr) {
-        if (motion > s_peak) s_peak = motion;
-        if (s_peak && (now_us - s_last_contact_us) > HB_COOLDOWN_US) {
-            uint8_t pl[HB_CONTACT_PAYLOAD_SIZE];
-            hb_put_u16(&pl[0], s_peak);
-            pl[2] = (uint8_t)s_rssi;
-            send_frame(HbMsgContact, pl, sizeof(pl));
-            s_last_contact_us = now_us;
-            s_peak = 0;
-        }
-    } else {
-        s_peak = 0;
-    }
+    s_presence = s_presence_ticks >= WIFEYE_PRESENCE_TICKS;
 
     /* Frame rate once per second. */
-    if (++s_ticks % HB_RATE_WINDOW_TICKS == 0) {
+    if (++s_ticks % WIFEYE_RATE_WINDOW_TICKS == 0) {
         uint32_t delta = frames - s_rate_frames;
         s_rate_frames = frames;
         s_rate = delta > 255 ? 255 : (uint8_t)delta;
-        s_flags = (delta == 0) ? HB_FLAG_NO_FRAMES : 0;
+        s_flags = (delta == 0) ? WIFEYE_FLAG_NO_FRAMES : 0;
     }
 
     send_motion();
-    if (s_ticks % HB_HELLO_TICKS == 0) send_hello();
+    if (s_ticks % WIFEYE_HELLO_TICKS == 0) send_hello();
 }
 
 /* ------------------------------------------------------------------ UART */
 
 static void handle_command(const uint8_t* pl, uint8_t len) {
-    if (len < HB_COMMAND_PAYLOAD_SIZE) return;
+    if (len < WIFEYE_COMMAND_PAYLOAD_SIZE) return;
     switch (pl[0]) {
-    case HbCmdCalibrate:
+    case WifeyeCmdCalibrate:
         calibrate();
         break;
-    case HbCmdSensitivity:
+    case WifeyeCmdSensitivity:
         set_sensitivity(pl[1]);
         break;
     default:
@@ -291,7 +330,7 @@ static void handle_command(const uint8_t* pl, uint8_t len) {
 static void uart_task(void* arg) {
     (void)arg;
     uint8_t buf[128];
-    HbParser parser = {0};
+    WifeyeParser parser = {0};
 
     for (;;) {
         uart_event_t ev;
@@ -300,9 +339,9 @@ static void uart_task(void* arg) {
 
         int len = uart_read_bytes(s_uart, buf, sizeof(buf), 0);
         for (int i = 0; i < len; i++) {
-            uint8_t type, plen, payload[HB_MAX_PAYLOAD];
-            if (hb_parser_feed(&parser, buf[i], &type, &plen, payload) &&
-                type == HbMsgCommand) {
+            uint8_t type, plen, payload[WIFEYE_MAX_PAYLOAD];
+            if (wifeye_parser_feed(&parser, buf[i], &type, &plen, payload) &&
+                type == WifeyeMsgCommand) {
                 handle_command(payload, plen);
             }
         }
@@ -311,14 +350,14 @@ static void uart_task(void* arg) {
 
 static void init_uart(void) {
     uart_config_t cfg = {
-        .baud_rate = HB_UART_BAUD,
+        .baud_rate = WIFEYE_UART_BAUD,
         .data_bits = UART_DATA_8_BITS,
         .parity = UART_PARITY_DISABLE,
         .stop_bits = UART_STOP_BITS_1,
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    ESP_ERROR_CHECK(uart_driver_install(s_uart, HB_UART_RX_BUF, HB_UART_TX_BUF, 8, &s_uart_queue, 0));
+    ESP_ERROR_CHECK(uart_driver_install(s_uart, WIFEYE_UART_RX_BUF, WIFEYE_UART_TX_BUF, 8, &s_uart_queue, 0));
     ESP_ERROR_CHECK(uart_param_config(s_uart, &cfg));
 #if CONFIG_IDF_TARGET_ESP32S2
     /* Official Flipper WiFi devboard: ESP32-S2 UART0 on GPIO43/44. */
@@ -359,7 +398,9 @@ static void init_wifi(void) {
         esp_wifi_set_csi_rx_cb(csi_rx_cb, NULL);
     }
 
-    wifi_promiscuous_filter_t filter = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT};
+    /* Management frames alone give ~6 CSI samples/s, which smears the motion
+     * EMA over ~0.7 s. Every frame makes the same filter respond in ~20 ms. */
+    wifi_promiscuous_filter_t filter = {.filter_mask = WIFI_PROMIS_FILTER_MASK_ALL};
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous_filter(&filter));
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
     if (s_csi_supported) esp_wifi_set_csi(true);
@@ -374,11 +415,11 @@ void app_main(void) {
 
     const esp_timer_create_args_t timer_args = {
         .callback = tick_cb,
-        .name = "heartbeat",
+        .name = "wifeye",
     };
     esp_timer_handle_t timer;
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, HB_TICK_MS * 1000));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, WIFEYE_TICK_MS * 1000));
 
     xTaskCreate(uart_task, "uart_rx", 3072, NULL, 6, NULL);
 

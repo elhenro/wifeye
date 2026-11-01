@@ -1,8 +1,8 @@
 App(
-    appid="heartbeat",
-    name="Heartbeat",
+    appid="wifeye",
+    name="WiFi Eye",
     apptype=FlipperAppType.EXTERNAL,
-    entry_point="heartbeat_app",
+    entry_point="wifeye_app",
     requires=["gui"],
     stack_size=4 * 1024,
     fap_category="GPIO",

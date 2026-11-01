@@ -6,6 +6,7 @@ __pycache__/
 *.pyc
 flipper/*.fap
 flipper/.ufbt/
+flipper/dist/
 .idea/
 .vscode/
-flipper/dist/
+.DS_Store

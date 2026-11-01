@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build / flash helper for Heartbeat.
+# Build / flash helper for Wifeye.
 #
 #   ./build.sh app           build the Flipper .fap
 #   ./build.sh install-app   build + copy to the connected Flipper
@@ -20,14 +20,19 @@ VENV="$ROOT/.venv"
 ensure_venv() {
     if [ ! -x "$VENV/bin/python" ]; then
         python3 -m venv "$VENV"
-        "$VENV/bin/pip" install -q --upgrade pip ufbt pyserial
+        "$VENV/bin/pip" install -q --upgrade pip ufbt pyserial esptool
     fi
 }
 
 build_app() {
     ensure_venv
+    # The Flipper runs Momentum dev (API 87.2). A newer SDK (e.g. 1.5.1 = API
+    # 88.2) produces a FAP the loader rejects with "app too new", so pin the
+    # SDK once with:
+    #   ufbt update -t f7 --local <(curl -sL \
+    #     https://update.flipperzero.one/builds/firmware/1.4.3/flipper-z-f7-sdk-1.4.3.zip)
     (cd flipper && "$VENV/bin/ufbt")
-    echo "FAP: flipper/dist/heartbeat.fap"
+    echo "FAP: flipper/dist/wifeye.fap"
 }
 
 install_app() {
@@ -47,7 +52,16 @@ idf_env() {
 build_fw() {
     idf_env
     (cd esp32 && IDF_TARGET=$IDF_TARGET idf.py build)
-    echo "FW: esp32/build/heartbeat.bin"
+    echo "FW: esp32/build/wifeye.bin"
+}
+
+run_tests() {
+    cc -std=c11 -Wall -Wextra -Werror -O1 \
+        tools/test_protocol.c -o /tmp/wifeye_protocol_test
+    /tmp/wifeye_protocol_test
+    cc -std=c11 -Wall -Wextra -Werror -O1 \
+        tools/test_cluster.c -o /tmp/wifeye_cluster_test
+    /tmp/wifeye_cluster_test
 }
 
 find_port() {
@@ -81,12 +95,9 @@ install-app) install_app ;;
 fw) build_fw ;;
 flash-fw) shift || true; flash_fw "${1:-}" ;;
 test)
-    cc -std=c11 -Wall -Wextra -Werror -O1 \
-        tools/test_protocol.c -o /tmp/heartbeat_protocol_test
-    /tmp/heartbeat_protocol_test
+    run_tests
     ;;
-all) build_app; build_fw; cc -std=c11 -Wall -Wextra -Werror -O1 \
-        tools/test_protocol.c -o /tmp/heartbeat_protocol_test && /tmp/heartbeat_protocol_test ;;
+all) build_app; build_fw; run_tests ;;
 clean)
     rm -rf flipper/dist flipper/.ufbt esp32/build esp32/sdkconfig esp32/sdkconfig.old
     ;;

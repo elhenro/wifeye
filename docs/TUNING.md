@@ -1,0 +1,66 @@
+# Tuning WiFi Eye
+
+Two layers: what the ESP32 computes per frame, and how the Flipper decides to
+call it motion. On-device sensitivity only moves one number; the rest are
+compile-time.
+
+## On device
+
+| Key | Effect |
+|-----|--------|
+| Left / Right | sensitivity `0..10`, `contact_thr = 600 − 40·sens` |
+| OK (short) | recalibrate: re-learn the empty-room baseline |
+
+Presence requires `motion > contact_thr / 2` for 8 ticks (400 ms); blips are
+gated at the same `contact_thr / 2` so the pill and the blips never disagree.
+At sensitivity 5 (`contact_thr = 400`) a *quiet* room measured ~110 with an AP
+at −87 dBm, i.e. 1.8× headroom.
+
+## Firmware constants (`esp32/main/wifeye.c`)
+
+| Constant | Default | Meaning |
+|----------|---------|---------|
+| `WIFEYE_MOTION_GAIN` | 12 | scale of the motion intensity: raise it if waving never crosses `contact_thr/2` |
+| `WIFEYE_BASE_ALPHA` | 16 | baseline follows the room by 1/16 per quiet frame |
+| `WIFEYE_BASE_QUIET_DEV` | 6 | baseline only re-learns below 6 % deviation (a mover must not become the baseline) |
+| `WIFEYE_MIN_MAG` | 8 | subcarriers below this magnitude are null/guard bins and never enter the math |
+| `s_cluster_thr` | 14 | per-subcarrier deviation (%) that counts as movement |
+| `WIFEYE_TICK_MS` | 50 | UART stream rate (20 Hz) |
+| `WIFEYE_PRESENCE_TICKS` | 8 | ticks above threshold needed to latch presence |
+
+### Symptom → knob
+
+| Symptom | Try |
+|---------|-----|
+| Never shows MOTION while you move | `WIFEYE_MOTION_GAIN` up, or `s_cluster_thr` down |
+| MOTION never clears when the room is empty | sensitivity down (raises `contact_thr`), or `WIFEYE_BASE_ALPHA` faster (smaller) |
+| Blips jitter around the dial | `s_cluster_thr` up (fewer, stronger runs) |
+| Only one blip for two people | expected: near-equal path lengths share a band |
+| Clicks/baseline never settles | check RSSI in the stream: below ~−85 dBm frames are too weak |
+| Band hop picks a dead channel | AP selection scores by frame count + RSSI; a quieter band in a busy room is normal |
+
+## Clustering (`esp32/main/wifeye_cluster.h`)
+
+| Constant | Default | Meaning |
+|----------|---------|---------|
+| `WIFEYE_CLUSTER_MAX` | 4 | blips per frame |
+| `WIFEYE_CLUSTER_MAX_SUB` | 64 | subcarriers processed (HT20 = 64) |
+| `WIFEYE_CLUSTER_GAP` | 2 | bins a run may skip and stay one run |
+| `WIFEYE_CLUSTER_MIN_WIDTH` | 2 | narrower runs are treated as noise |
+
+## Other boards
+
+`WIFEYE_UART_PORT`, `WIFEYE_UART_BAUD` and the pin block in `app_main` are the
+only non-portable parts. The official devboard routes UART0 to GPIO43/44 and
+the Flipper reads it on its USART. Boards with native USB (C3/C6) also work
+over UART, but USB-CDC would tie the console to the same pins - keep UART0.
+
+## Measuring instead of guessing
+
+`tools/monitor.py` prints per-second `motion now/avg/max`, frame rate, cluster
+energies and RSSI. Use it with the WiFi Eye app closed and the
+**GPIO → USB-UART Bridge** open:
+
+```sh
+./.venv/bin/python tools/monitor.py -t 30
+```

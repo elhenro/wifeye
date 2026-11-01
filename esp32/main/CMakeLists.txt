@@ -1,4 +1,4 @@
-idf_component_register(SRCS "heartbeat.c" INCLUDE_DIRS ".")
+idf_component_register(SRCS "wifeye.c" INCLUDE_DIRS ".")
 
 # Single source of truth for the wire format, shared with the Flipper app.
 target_include_directories(${COMPONENT_LIB} PRIVATE

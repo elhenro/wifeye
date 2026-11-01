@@ -1,0 +1,47 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build FAP (SDK 1.4.3 / API 87)
+        run: |
+          pip install ufbt
+          cd flipper
+          curl -sL -o /tmp/f7-sdk.zip \
+            https://update.flipperzero.one/builds/firmware/1.4.3/flipper-z-f7-sdk-1.4.3.zip
+          ufbt update -t f7 --local /tmp/f7-sdk.zip
+          ufbt
+      - name: Build firmware
+        uses: docker://espressif/idf:release-v5.4
+        with:
+          args: bash -c ". $IDF_PATH/export.sh && cd esp32 && idf.py set-target esp32s2 && idf.py build"
+      - name: Stage release bundle
+        run: |
+          mkdir -p out/wifeye/apps/GPIO out/wifeye/apps_data/wifeye
+          cp flipper/dist/*.fap out/wifeye/apps/GPIO/wifeye.fap
+          cp esp32/build/bootloader/bootloader.bin out/wifeye/apps_data/wifeye/
+          cp esp32/build/partition_table/partition-table.bin out/wifeye/apps_data/wifeye/
+          cp esp32/build/wifeye.bin out/wifeye/apps_data/wifeye/
+          cd out && zip -r wifeye-sd-bundle.zip wifeye
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/wifeye/apps/GPIO/wifeye.fap
+            out/wifeye/apps_data/wifeye/bootloader.bin
+            out/wifeye/apps_data/wifeye/partition-table.bin
+            out/wifeye/apps_data/wifeye/wifeye.bin
+            out/wifeye-sd-bundle.zip
+          generate_release_notes: true
