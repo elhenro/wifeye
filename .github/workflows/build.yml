@@ -11,12 +11,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Protocol + clustering tests
+      - name: Protocol + clustering + ROM framing tests
         run: |
           cc -std=c11 -Wall -Wextra -Werror -O1 tools/test_protocol.c -o /tmp/test_protocol
           /tmp/test_protocol
           cc -std=c11 -Wall -Wextra -Werror -O1 tools/test_cluster.c -o /tmp/test_cluster
           /tmp/test_cluster
+          cc -std=c11 -Wall -Wextra -Werror -O1 tools/test_esp_rom.c -o /tmp/test_esp_rom
+          /tmp/test_esp_rom
 
   fap:
     runs-on: ubuntu-latest

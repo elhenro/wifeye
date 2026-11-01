@@ -51,10 +51,23 @@ bridge for you):
 It prints when to hold **BOOT** and tap **RESET** on the devboard; the buttons
 are not wired to DTR/RTS, so this step stays manual.
 
-**From the Flipper, no computer:** copy `bootloader.bin`, `partition-table.bin`
-and `wifeye.bin` to `/ext/apps_data/wifeye/` and flash them with
-[ESP Flasher](https://github.com/0xchocolate/flipperzero-esp-flasher):
-`0x1000`, `0x8000`, `0x10000`. Hold **BOOT**, tap **RESET** first.
+**From the Flipper, no computer:** put the three images where the app looks
+for them and let it drive the ESP32 ROM loader itself:
+
+```sh
+./build.sh fw       # ESP32 images into esp32/build/
+./build.sh install  # .fap + images onto the SD card
+```
+
+Then on the Flipper: **Left → Flash firmware → OK**, with the board in
+download mode (**hold BOOT, tap RESET, release BOOT**). The screen reports
+progress and then whether the chip rebooted on its own; if it says *still in
+ROM*, tap **RESET** once on the devboard - the ROM does not always leave
+download mode after a flash.
+
+The images live in `/ext/apps_data/wifeye/` and can equally be flashed from
+another tool, e.g. [ESP Flasher](https://github.com/0xchocolate/flipperzero-esp-flasher)
+at `0x1000`, `0x8000`, `0x10000`. The release page ships the same SD bundle.
 
 ### 2. App on the Flipper
 
@@ -73,16 +86,18 @@ gates presence above it.
 
 | Key | Action |
 |-----|--------|
+| Up / Down | sensitivity 0–10 |
 | OK (short) | recalibrate the baseline (do this when the room is empty) |
-| Left / Right | sensitivity 0–10 |
+| Left | menu: Radar, Flash firmware, Info / help |
 | Back | exit |
 
 ## Build from source
 
 ```sh
-./build.sh test   # host unit tests: wire protocol, subcarrier clustering
-./build.sh app    # Flipper FAP
-./build.sh fw     # ESP-IDF firmware, target esp32s2 by default
+./build.sh test   # host unit tests: wire protocol, clustering, ROM frames
+./build.sh app     # Flipper FAP
+./build.sh fw      # ESP-IDF firmware, target esp32s2 by default
+./build.sh install # FAP + ESP32 images onto the SD card
 ./build.sh all
 ```
 
