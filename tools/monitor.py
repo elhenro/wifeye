@@ -51,6 +51,9 @@ def main():
             if typ == 1:
                 print(f"hello: proto {pl[0]}.{pl[1]} sens={pl[2]} csi={pl[3]} "
                       f"chip={pl[5:5 + pl[4]].decode(errors='replace')}")
+            elif typ == 126:
+                print(f"gate={pl[0] | pl[1] << 8} floor={pl[2] | pl[3] << 8} "
+                      f"sens={pl[4]} presence={pl[5]}")
             elif typ == 2:
                 sec = int(time.time() - start)
                 window = window or {"s": sec, "m": [], "rates": [], "rssi": [], "counts": [], "e": []}

@@ -30,6 +30,7 @@ typedef enum {
     WifeyeMsgHello = 0x01, /* ESP -> Flipper: version, sensitivity, chip name */
     WifeyeMsgMotion = 0x02, /* ESP -> Flipper, 20 Hz: motion, rssi, target clusters */
     WifeyeMsgCommand = 0x10, /* Flipper -> ESP: calibrate / sensitivity */
+    WifeyeMsgDebug = 0x7E,   /* ESP -> host, 1 Hz: gate, floor, sensitivity */
 } WifeyeMsgType;
 
 typedef enum {

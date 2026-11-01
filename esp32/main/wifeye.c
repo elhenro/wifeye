@@ -49,7 +49,9 @@
  * RSSI and the room's static multipath. Three seconds of quiet boot measure
  * it, and the gate sits above whatever this room actually produces. */
 #define WIFEYE_FLOOR_TICKS 60 /* 3 s at 20 Hz */
-#define WIFEYE_FLOOR_DIV 4 /* learned floor + 25% */
+#define WIFEYE_GATE_PCT 40     /* margin above the idle floor at sensitivity 0 */
+#define WIFEYE_GATE_PCT_SENS 3 /* each sensitivity step removes 3 % of margin */
+#define WIFEYE_GATE_MIN 50 /* learned floor + 25% */
 #define WIFEYE_GATE_MAX 900 /* never learn a gate that mutes the sensor */
 
 #define WIFEYE_MOTION_GAIN 12
@@ -70,7 +72,6 @@ static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static int16_t s_base[WIFEYE_MAX_SUBCARRIERS];
 static int16_t s_dev[WIFEYE_MAX_SUBCARRIERS];
 static uint8_t s_valid[WIFEYE_MAX_SUBCARRIERS];
-static uint8_t s_n_valid;
 static int32_t s_base_ref; /* mean magnitude of the calibrated frame */
 static bool s_base_ready;
 static uint16_t s_motion_ema;
@@ -80,7 +81,6 @@ static bool s_csi_supported;
 static WifeyeClusterResult s_clusters; /* guarded by s_mux */
 
 /* Timer task state. */
-static uint16_t s_contact_thr = 400;
 static uint16_t s_cluster_thr = 14;
 static uint8_t s_sensitivity = 5;
 static uint16_t s_presence_ticks;
@@ -163,7 +163,6 @@ static void csi_rx_cb(void* ctx, wifi_csi_info_t* info) {
             s_valid[i] = (uint8_t)(mags[i] >= WIFEYE_MIN_MAG);
             s_dev[i] = 0;
         }
-        s_n_valid = used;
         s_base_ref = sum / used;
 
         portENTER_CRITICAL(&s_mux);
@@ -205,7 +204,21 @@ static void csi_rx_cb(void* ctx, wifi_csi_info_t* info) {
     WifeyeClusterResult res;
     wifeye_cluster_scan(s_dev, n, s_cluster_thr, &res);
 
-    int32_t mean = (int32_t)(res.dev_sum / s_n_valid); /* percent deviation, valid bins only */
+    /* Magnitude-weighted deviation. A weak bin at magnitude 8 swings +/-37 %
+     * on a couple of counts of noise, a strong bin at 60 only +/-5 %, yet the
+     * unweighted mean counted both the same - measured idle peak 153 against
+     * a walking mean of 129, i.e. no gate can separate them. Weighting by the
+     * bin's own strength keeps the noise out of the number. */
+    int64_t wdev = 0, wsum = 0;
+    for (uint8_t i = 0; i < n; i++) {
+        if (!s_valid[i]) continue;
+        int32_t w = s_base[i];
+        if (w < WIFEYE_MIN_MAG) w = WIFEYE_MIN_MAG;
+        int32_t d = s_dev[i];
+        wdev += (int64_t)(d < 0 ? -d : d) * w;
+        wsum += w;
+    }
+    int32_t mean = wsum > 0 ? (int32_t)(wdev / wsum) : 0;
     int32_t raw = mean * WIFEYE_MOTION_GAIN;
     if (raw > 1000) raw = 1000;
     if (raw < 0) raw = 0;
@@ -228,15 +241,13 @@ static void calibrate(void) {
     s_motion_ema = 0;
     s_floor = 0;
     s_floor_ticks = 0;
-    s_gate = (uint16_t)(s_contact_thr / 2);
+    s_gate = WIFEYE_GATE_MIN;
     portEXIT_CRITICAL(&s_mux);
 }
 
 static void set_sensitivity(uint8_t sens) {
     if (sens > 10) sens = 10;
     s_sensitivity = sens;
-    s_contact_thr = (uint16_t)(600 - sens * 40);
-    s_gate = (uint16_t)(s_contact_thr / 2);
     /* High sensitivity -> lower bar for a bin to count as moving. */
     s_cluster_thr = (uint16_t)(24 - sens * 2);
     /* Re-learn the idle floor: the new sensitivity changes every threshold. */
@@ -338,12 +349,14 @@ static void tick_cb(void* arg) {
         if (motion > s_floor) s_floor = motion;
         s_floor_ticks++;
     }
-    uint16_t gate = (uint16_t)(s_contact_thr / 2);
-    if (s_floor_ticks >= WIFEYE_FLOOR_TICKS) {
-        uint16_t learned = (uint16_t)(s_floor + s_floor / WIFEYE_FLOOR_DIV);
-        if (learned > WIFEYE_GATE_MAX) learned = WIFEYE_GATE_MAX;
-        if (learned > gate) gate = learned;
-    }
+    /* The gate is a percentage above the idle floor this room actually
+     * produced; a hardcoded 200 had no relation to it (idle peaked at 153,
+     * walking at 213). Higher sensitivity = smaller margin. */
+    int32_t pct = WIFEYE_GATE_PCT - (int32_t)s_sensitivity * WIFEYE_GATE_PCT_SENS;
+    int32_t learned = s_floor + s_floor * pct / 100;
+    if (learned > WIFEYE_GATE_MAX) learned = WIFEYE_GATE_MAX;
+    if (learned < WIFEYE_GATE_MIN) learned = WIFEYE_GATE_MIN;
+    uint16_t gate = (uint16_t)learned;
     portENTER_CRITICAL(&s_mux);
     s_gate = gate;
     portEXIT_CRITICAL(&s_mux);
@@ -362,6 +375,11 @@ static void tick_cb(void* arg) {
         s_rate_frames = frames;
         s_rate = delta > 255 ? 255 : (uint8_t)delta;
         s_flags = (delta == 0) ? WIFEYE_FLAG_NO_FRAMES : 0;
+        uint8_t dbg[6] = {
+            (uint8_t)(gate & 0xFF), (uint8_t)(gate >> 8),
+            (uint8_t)(s_floor & 0xFF), (uint8_t)(s_floor >> 8),
+            s_sensitivity, (uint8_t)s_presence};
+        send_frame(WifeyeMsgDebug, dbg, sizeof(dbg));
     }
 
     send_motion();

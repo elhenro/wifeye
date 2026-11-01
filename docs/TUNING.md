@@ -29,6 +29,7 @@ gate is clamped at `WIFEYE_GATE_MAX`. OK (recalibrate) restarts the learning.
 |----------|---------|---------|
 | `WIFEYE_MOTION_GAIN` | 12 | scale of the motion intensity: raise it if waving never crosses `contact_thr/2` |
 | `WIFEYE_BASE_ALPHA` | 16 | baseline follows the room by 1/16 per quiet frame |
+| deviation weighting | by baseline magnitude | weak bins swing tens of percent on two counts of noise; unweighted they drown the strong bins |
 | `WIFEYE_BASE_QUIET_DEV` | 6 | baseline only re-learns below 6 % deviation (a mover must not become the baseline) |
 | `WIFEYE_MIN_MAG` | 8 | subcarriers below this magnitude are null/guard bins and never enter the math |
 | `WIFEYE_REF_FLOOR` | 24 | smallest divisor for a bin's deviation: two noise counts on a weak bin must not read as 50 % |
@@ -36,8 +37,14 @@ gate is clamped at `WIFEYE_GATE_MAX`. OK (recalibrate) restarts the learning.
 | `s_cluster_thr` | 14 | per-subcarrier deviation (%) that counts as movement |
 | `WIFEYE_TICK_MS` | 50 | UART stream rate (20 Hz) |
 | `WIFEYE_PRESENCE_TICKS` | 8 | ticks above `gate` needed to latch presence |
+
+`tools/monitor.py` also prints the 1 Hz diagnostics frame: `gate`, learned
+`floor`, sensitivity and presence, so a capture shows what the device was
+comparing against instead of inferring it from the motion column.
 | `WIFEYE_FLOOR_TICKS` | 60 | ticks (3 s) of quiet boot spent measuring the idle floor |
-| `WIFEYE_FLOOR_DIV` | 4 | gate = learned floor + floor/4 |
+| `WIFEYE_GATE_PCT` | 40 | margin above the learned idle floor at sensitivity 0 |
+| `WIFEYE_GATE_PCT_SENS` | 3 | each sensitivity step removes 3 % of that margin |
+| `WIFEYE_GATE_MIN` | 50 | floor for the gate, used until the idle floor is learned |
 | `WIFEYE_GATE_MAX` | 900 | ceiling on the learned gate, so a noisy boot can never mute the sensor |
 
 ### Symptom → knob
