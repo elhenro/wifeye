@@ -139,6 +139,6 @@ one source of truth, host-tested.
 
 ## License
 
-MIT - see [LICENSE](LICENSE). Not affiliated with Flipper Devices. Passive
+MITNC-1.1 - see [LICENSE](LICENSE). Not affiliated with Flipper Devices. Passive
 sensing of radio characteristics only; you are responsible for what local law
 allows you to sense.
